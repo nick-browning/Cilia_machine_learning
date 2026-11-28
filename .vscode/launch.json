@@ -1,0 +1,78 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Cilia: crop + track one video",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/cilia_tracking.py",
+      "args": ["--video", "${input:videoPath}"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Cilia: crop + track every video in videos/",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/cilia_tracking.py",
+      "args": ["--video", "videos"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Cilia: re-track videos/ with saved crops (no window)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/cilia_tracking.py",
+      "args": ["--video", "videos", "--reuse-crop"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Cilia: manual selection - click points, DIS tracking (default)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/cilia_tracking.py",
+      "args": ["--video", "${input:videoPath}", "--manual-selection"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Cilia: manual selection - click points, Farneback tracking (as in Colab script)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/cilia_tracking.py",
+      "args": ["--video", "${input:videoPath}", "--manual-selection", "--manual-method", "farneback"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Cilia: review existing tracking (video player with points)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/cilia_tracking.py",
+      "args": ["--video", "${input:videoPath}", "--review"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Cilia: run with CONFIG block",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/cilia_tracking.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Cilia: validate tracking on synthetic videos",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/tests/validate_tracking.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    }
+  ],
+  "inputs": [
+    {"id": "videoPath", "type": "promptString", "description": "Video path (relative to project)", "default": "videos/"}
+  ]
+}

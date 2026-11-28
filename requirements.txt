@@ -1,0 +1,4 @@
+matplotlib==3.11.2
+numpy==2.5.5
+opencv-python==5.1.0.95
+scipy==1.18.1

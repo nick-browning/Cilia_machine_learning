@@ -221,3 +221,106 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# =====================================================================
+# Project rules (patient data, generated files, local-only docs)
+# =====================================================================
+# ===== Patient data: never commit =====
+# A leading slash means "repo root only", so src/data/ is still tracked
+/data/
+/outputs/
+/results/
+
+# Videos and microscopy files, wherever they are
+*.avi
+*.mp4
+*.mov
+*.mkv
+*.cine
+*.mraw
+*.nd2
+*.czi
+*.tif
+*.tiff
+
+# Tables that may hold patient IDs, labels or extracted features
+*.csv
+*.tsv
+*.xlsx
+*.parquet
+
+# ===== Arrays, models and training runs =====
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.pkl
+*.pickle
+*.joblib
+*.pt
+*.pth
+*.ckpt
+*.keras
+*.onnx
+*.safetensors
+/models/
+checkpoints/
+runs/
+lightning_logs/
+wandb/
+mlruns/
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# ===== Slurm / HPC logs =====
+slurm-*.out
+*.out
+*.err
+*.log
+logs/
+
+# ===== Secrets =====
+.env
+.env.*
+!.env.example
+
+# ===== Editors and operating systems =====
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+
+# ===== Generated test data (recreate with tests/make_synthetic_videos.py + validate_tracking.py) =====
+tests/synthetic/
+tests/synthetic_results/
+
+# ===== Keep the project's VS Code run configs (no secrets) =====
+!.vscode/
+.vscode/*
+!.vscode/launch.json
+!.vscode/settings.json
+
+# ===== Not shared in the repo =====
+CLAUDE.md
+tests/
