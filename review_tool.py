@@ -109,6 +109,7 @@ class TrackViewer:
                 x += self.size[0]
         p = (np.array([x, y], float) + 0.5) / self.k - 0.5
         d = np.sqrt(((self.pos[self.t] - p) ** 2).sum(axis=1))
+        d = np.where(np.isfinite(d), d, np.inf)       # frame-by-frame: points without a position
         j = int(np.argmin(d))
         self.selected = j if d[j] * self.k <= 12 else None
 
@@ -161,17 +162,21 @@ class TrackViewer:
         t, pos, valid = self.t, self.pos, self.valid
         r = int(max(2, min(4, self.k / 2)) * 4)
         t0 = max(0, t - self.tail)
-        P = self._disp(np.nan_to_num(pos[max(0, t0):t + 1]))   # (L, N, 2)
+        seg_pos = pos[max(0, t0):t + 1]
+        fin = np.isfinite(seg_pos).all(axis=2)                    # (L, N); frame-by-frame has gaps
+        P = self._disp(np.nan_to_num(seg_pos))                    # (L, N, 2)
         for idx in self.chains:
-            if len(idx) > 1:
+            if len(idx) > 1 and fin[-1, idx].all():
                 cv2.polylines(img, [np.ascontiguousarray(P[-1, idx])], False, self.cols[idx[0]], 2,
                               cv2.LINE_AA, shift=2)                  # the cilium, base -> tip
         for j in range(self.N):
+            if not fin[-1, j]:
+                continue
             ok = valid[t, j]
             if not ok and self.reliable_only:
                 continue
             if self.show_trails:
-                seg = np.ascontiguousarray(P[:, j])
+                seg = np.ascontiguousarray(P[fin[:, j], j])
                 if len(seg) > 1:
                     cv2.polylines(img, [seg], False, self.cols[j], 1, cv2.LINE_AA, shift=2)
             # filled = reliable position, ring = flagged unreliable (same colour, so the point
@@ -179,11 +184,14 @@ class TrackViewer:
             cv2.circle(img, tuple(P[-1, j]), r, self.cols[j], -1 if ok else 2, cv2.LINE_AA, shift=2)
         if self.selected is not None:
             j = self.selected
-            path = self._disp(pos[:, j])
-            cv2.polylines(img, [path], False, (255, 255, 255), 1, cv2.LINE_AA, shift=2)
-            cv2.circle(img, tuple(path[t]), r + 12, (255, 255, 255), 2, cv2.LINE_AA, shift=2)
-            cv2.circle(img, tuple(path[t]), r, self.cols[j], -1 if valid[t, j] else 2,
-                       cv2.LINE_AA, shift=2)
+            okp = np.isfinite(pos[:, j]).all(axis=1)
+            path = self._disp(np.nan_to_num(pos[:, j]))
+            cv2.polylines(img, [np.ascontiguousarray(path[okp])], False, (255, 255, 255), 1,
+                          cv2.LINE_AA, shift=2)
+            if okp[t]:
+                cv2.circle(img, tuple(path[t]), r + 12, (255, 255, 255), 2, cv2.LINE_AA, shift=2)
+                cv2.circle(img, tuple(path[t]), r, self.cols[j], -1 if valid[t, j] else 2,
+                           cv2.LINE_AA, shift=2)
 
     def render(self):
         img = self._base()

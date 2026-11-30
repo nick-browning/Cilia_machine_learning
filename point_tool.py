@@ -199,7 +199,9 @@ def load_points(path: Path) -> dict[str, list[dict]]:
     return out
 
 
-def save_points(path: Path, video_name: str, points: list[dict]) -> None:
+def save_points(path: Path, video_name: str, points: list[dict], per_frame: bool = False) -> None:
+    """per_frame: number the points from the base on each frame separately (frame-by-frame
+    tracking, where every frame has its own clicks), instead of once per cilium."""
     allp = load_points(path)
     allp[video_name] = points
     with open(path, "w", newline="") as f:
@@ -208,8 +210,9 @@ def save_points(path: Path, video_name: str, points: list[dict]) -> None:
         for name in sorted(allp):
             order = {}
             for p in allp[name]:
-                i = order.get(p["cilium"], 0)
-                order[p["cilium"]] = i + 1
+                key = (p["cilium"], p["frame"]) if per_frame else p["cilium"]
+                i = order.get(key, 0)
+                order[key] = i + 1
                 w.writerow([name, p["cilium"], i, p["frame"], f"{p['x']:.2f}", f"{p['y']:.2f}"])
 
 

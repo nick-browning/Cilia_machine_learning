@@ -34,6 +34,9 @@ Run
                                                     # yourself; tracked with DIS optical flow
     .venv/bin/python cilia_tracking.py --video videos/X.mp4 --manual-selection --manual-method farneback
                                                     # ...or with Farneback flow, as in the Colab script
+    .venv/bin/python cilia_tracking.py --video videos/X.mp4 --manual-selection --manual-method frame-by-frame
+                                                    # ...or mark every cilium on every frame yourself
+                                                    #   (no tracker: the reference to compare against)
 Or edit CONFIG below and press Run in VS Code.
 
 Method (why it is accurate)
@@ -85,8 +88,9 @@ CONFIG = dict(
     um_per_px=0.20,           # spatial calibration, µm per pixel
     manual_selection=False,   # True = click the points to track yourself (after cropping)
     manual_method="dis",      # tracker for clicked points: "dis" (DIS optical flow with reference
-                              #   frames, snapping onto cilia and drift correction) or "farneback"
-                              #   (Farneback flow frame to frame, as in the old Colab script)
+                              #   frames, snapping onto cilia and drift correction), "farneback"
+                              #   (Farneback flow frame to frame, as in the old Colab script) or
+                              #   "frame-by-frame" (you click every cilium on every frame; no tracker)
 )
 
 
@@ -177,6 +181,15 @@ class Settings:
                                         #   "farneback": Farneback flow frame to frame, as in the
                                         #   Colab script. On synthetic cilia with perfect clicks
                                         #   "farneback" drifted 1-6 µm over 300 frames.
+                                        #   "frame-by-frame": no tracker; you mark every cilium on
+                                        #   every frame (Chioccioli et al. 2019), the reference
+    # frame-by-frame (--manual-method frame-by-frame): each frame's clicks along a cilium are fitted
+    # with x(s), y(s) polynomials in distance along the clicks (Chioccioli et al. 2019, bioRxiv 614966)
+    fbf_poly_degree: int = 4            # polynomial degree, as in the paper (lower if fewer clicks)
+    fbf_points_per_cilium: int = 7      # output points per cilium, evenly spaced in arc length from
+                                        #   base to tip (the paper's users clicked about 7)
+    fbf_max_gap_frames: int = 10        # unmarked runs up to this long are filled by linear
+                                        #   interpolation (flagged unreliable); longer gaps stay empty
 
     # output
     save_csv: bool = True               # tracks.csv (long format; large for long videos)
@@ -964,6 +977,167 @@ def _track_manual_dis(raw, pts0, start, crop, offset, s: Settings, progress=True
     return traj, fb, ok, dict(ridge_polarity=polarity, beat_frequency_estimate_hz=_r(beat, 2))
 
 
+def analyse_frame_by_frame(path: Path, crop, points: list[dict], s: Settings, out_dir: Path,
+                           progress=True) -> dict:
+    """Frame-by-frame manual tracking (Chioccioli et al. 2019): the user clicked each cilium
+    base -> tip on every frame. Each frame's clicks are fitted with x(s), y(s) polynomials and
+    resampled at fbf_points_per_cilium points evenly spaced in arc length. Short unmarked gaps
+    are interpolated linearly and flagged (valid = False); nothing is tracked."""
+    import dataclasses
+    import frame_tool
+
+    t_start = time.time()
+    groups: dict[tuple[int, int], list] = {}
+    for p in points:
+        groups.setdefault((int(p["frame"]), int(p["cilium"])), []).append([p["x"], p["y"]])
+    fits = {}
+    for key, xy in groups.items():
+        f = frame_tool.fit_cilium(xy, s.fbf_poly_degree)
+        if f is not None:
+            fits[key] = f
+    if not fits:
+        raise ValueError("no frame has a cilium with 2 or more clicked points")
+    uniq = sorted({c for _, c in fits})
+    f_lo, f_hi = min(f for f, _ in fits), max(f for f, _ in fits)
+    sr = dataclasses.replace(s, start_frame=f_lo, max_frames=f_hi - f_lo + 1)
+    raw, first, (px0, py0) = load_cropped(path, crop, sr)
+    T, C, K = len(raw), len(uniq), s.fbf_points_per_cilium
+    if T < f_hi - f_lo + 1:
+        raise ValueError(f"marks go to frame {f_hi} but only {f_lo + T - 1} could be read")
+    D = s.fbf_poly_degree + 1
+    traj = np.full((T, C * K, 2), np.nan)
+    marked = np.zeros((T, C), bool)
+    n_clicks = np.zeros((T, C), int)
+    length_px = np.full((T, C), np.nan)
+    poly_x, poly_y = np.full((T, C, D), np.nan), np.full((T, C, D), np.nan)
+    for (f, c0), (a, b, L) in fits.items():
+        t, c = f - f_lo, uniq.index(c0)
+        pts, arc = frame_tool.resample_curve(a, b, L, K)
+        traj[t, c * K:(c + 1) * K] = pts
+        marked[t, c] = True
+        n_clicks[t, c] = len(groups[(f, c0)])
+        length_px[t, c] = arc
+        poly_x[t, c], poly_y[t, c] = a, b
+    # fill short unmarked gaps by linear interpolation in time (the paper interpolated the
+    # polynomial coefficients; interpolating the resampled points is the same idea and keeps the
+    # points evenly spaced)
+    n_interp = np.zeros(C, int)
+    tt = np.arange(T)
+    for c in range(C):
+        m = np.flatnonzero(marked[:, c])
+        gap_ok = np.zeros(T, bool)
+        for a_, b_ in zip(m[:-1], m[1:]):
+            if 1 < b_ - a_ <= s.fbf_max_gap_frames + 1:
+                gap_ok[a_ + 1:b_] = True
+        n_interp[c] = gap_ok.sum()
+        for j in range(c * K, (c + 1) * K):
+            for d in range(2):
+                traj[gap_ok, j, d] = np.interp(tt[gap_ok], m, traj[m, j, d])
+    cil = np.repeat(np.arange(C), K)
+    order = np.tile(np.arange(K), C)
+    valid = marked[:, cil]                                  # positions that were clicked
+    has = np.isfinite(traj[..., 0])                         # clicked or interpolated
+    cal, fps = s.um_per_px, s.true_fps
+    traj_um = traj * cal
+    if progress:
+        print(f"  frames {f_lo}-{f_hi} ({T}), crop x={crop[0]} y={crop[1]} {crop[2]}x{crop[3]} px, "
+              f"{len(points)} clicks on {int(marked.sum())} cilium-frames, {C} cilia; "
+              f"frame-by-frame manual tracking (no optical flow)")
+
+    # motion metrics on every position with a value (interpolated ones included, so that marking
+    # every 2nd frame still gives speeds), per cilium over its own frame span
+    N = C * K
+    exc, sp_med, sp_p95, axis_deg = (np.full(N, np.nan) for _ in range(4))
+    cilia_rows = []
+    for c in range(C):
+        span = np.flatnonzero(has[:, c * K])
+        idx = np.arange(c * K, (c + 1) * K)
+        if len(span):
+            sub = traj_um[span[0]:span[-1] + 1][:, idx]
+            ok = np.isfinite(sub[..., 0])
+            sub = np.where(ok[..., None], sub, np.nanmean(sub, axis=0))   # longer gaps: mean
+            e, m1, m2, ax = point_metrics(sub, ok, fps)
+            exc[idx], sp_med[idx], sp_p95[idx], axis_deg[idx] = e, m1, m2, ax
+        tip, base = idx[-1], idx[0]
+        f_tip = _main_frequency(traj_um[:, tip], has[:, tip], fps, s)
+        L = length_px[marked[:, c], c] * cal
+        cilia_rows.append(dict(
+            cilium=c + 1, frames_marked=int(marked[:, c].sum()), frames_interpolated=int(n_interp[c]),
+            first_frame=int(span[0] + f_lo) if len(span) else None,
+            last_frame=int(span[-1] + f_lo) if len(span) else None,
+            clicks_per_frame_median=_r(np.median(n_clicks[marked[:, c], c]), 1),
+            length_median_um=_r(np.median(L)), length_min_um=_r(L.min()), length_max_um=_r(L.max()),
+            base_excursion_um=_r(exc[base]), tip_excursion_um=_r(exc[tip]),
+            tip_speed_median_um_s=_r(sp_med[tip]), tip_speed_p95_um_s=_r(sp_p95[tip]),
+            tip_main_frequency_hz=_r(f_tip), tip_marked_fraction=round(float(marked[:, c].mean()), 3)))
+
+    summary = dict(
+        video=path.name, mode="manual frame by frame (every cilium clicked on every frame, "
+                              "polynomial fit per frame; Chioccioli et al. 2019)",
+        manual_method="frame-by-frame",
+        crop_x=crop[0], crop_y=crop[1], crop_w=crop[2], crop_h=crop[3],
+        first_frame=f_lo, last_frame=f_hi, n_frames=int(T), duration_s=round(T / fps, 4),
+        n_cilia=C, n_points=N, n_clicks=len(points), n_cilium_frames_marked=int(marked.sum()),
+        marked_fraction=round(float(valid.mean()), 4), reliable_fraction=round(float(valid.mean()), 4),
+        n_outlier_frames=0, cilia=cilia_rows, true_fps=fps, um_per_px=cal,
+        file_fps_tag=container_fps(path), runtime_s=round(time.time() - t_start, 1),
+        analysed_at=datetime.now().isoformat(timespec="seconds"))
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with open(out_dir / "summary.json", "w") as f:
+        json.dump(dict(summary=summary, settings=asdict(s)), f, indent=2)
+    first_xy = np.array([traj[np.flatnonzero(has[:, j])[0], j] if has[:, j].any() else [np.nan] * 2
+                         for j in range(N)])
+    np.savez_compressed(
+        out_dir / "tracks.npz", xy_px=traj.astype(np.float32), xy_raw_px=traj.astype(np.float32),
+        valid=valid, marked=marked, n_clicks=n_clicks, length_px=length_px.astype(np.float32),
+        poly_x=poly_x, poly_y=poly_y, step_fb_error_px=np.zeros((T, N), np.float32),
+        outlier_frames=np.zeros(T, bool), cilium_id=cil, point_index=order,
+        frame=np.arange(T) + f_lo, time_s=np.arange(T) / fps, seed_px=first_xy.astype(np.float32),
+        crop=np.array(crop), fps=fps, um_per_px=cal)
+    with open(out_dir / "cilia.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(cilia_rows[0]))
+        w.writeheader()
+        w.writerows(cilia_rows)
+    with open(out_dir / "clicks.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["cilium", "frame", "order_from_base", "x_px", "y_px"])
+        for (fr, c0) in sorted(groups, key=lambda k: (uniq.index(k[1]) if k[1] in uniq else 99, k[0])):
+            if c0 in uniq:
+                for i, (x, y) in enumerate(groups[(fr, c0)]):
+                    w.writerow([uniq.index(c0) + 1, fr, i, f"{x:.2f}", f"{y:.2f}"])
+    with open(out_dir / "points.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["point_id", "cilium", "index_from_base", "fraction_of_length", "excursion_um",
+                    "speed_median_um_s", "speed_p95_um_s", "motion_axis_deg", "marked_fraction"])
+        for j in range(N):
+            w.writerow([j, cil[j] + 1, order[j], f"{order[j] / max(K - 1, 1):.3f}",
+                        *("" if not np.isfinite(v) else f"{v:.3f}"
+                          for v in (exc[j], sp_med[j], sp_p95[j], axis_deg[j])),
+                        f"{valid[:, j].mean():.3f}"])
+    if s.save_csv:
+        fr = np.repeat(np.arange(T) + f_lo, N)
+        data = np.column_stack([np.tile(np.arange(N), T), np.tile(cil + 1, T), np.tile(order, T),
+                                fr, fr / fps, traj.reshape(-1, 2), traj_um.reshape(-1, 2),
+                                valid.reshape(-1)])
+        data = data[has.reshape(-1)]
+        np.savetxt(out_dir / "tracks.csv", data, delimiter=",",
+                   fmt=["%d", "%d", "%d", "%d", "%.5f", "%.3f", "%.3f", "%.4f", "%.4f", "%d"],
+                   header="point_id,cilium,index_from_base,frame,time_s,x_px,y_px,x_um,y_um,marked",
+                   comments="")
+    trajc = traj - [px0, py0]
+    region = (crop[0] - px0, crop[1] - py0, crop[2], crop[3])
+    if s.save_video:
+        write_overlay_video(out_dir / "tracking_overlay.mp4", raw, region, trajc, valid, sr,
+                            first_xy, cilium_id=cil, point_index=order)
+    if s.save_plots:
+        disp = np.zeros((T, N))
+        disp[1:] = np.sqrt((np.diff(traj, axis=0) ** 2).sum(axis=2)) * cal
+        save_manual_overview(out_dir / "tracking_overview.png", path.name, first, crop, raw, region,
+                             trajc, valid, cil, order, disp, None, sr, summary, length_px=length_px)
+    return summary
+
+
 def _r(v, nd=3):
     return None if v is None or not np.isfinite(v) else round(float(v), nd)
 
@@ -985,7 +1159,9 @@ def _main_frequency(xy_um: np.ndarray, ok: np.ndarray, fps: float, s: Settings):
 
 
 def save_manual_overview(path, name, first, crop, raw, region, traj, valid, cil, order, disp,
-                         outlier, s, sm):
+                         outlier, s, sm, length_px=None):
+    """outlier=None (frame-by-frame mode): no outlier filter; the last panel shows each
+    cilium's length over time instead (length_px (T, n_cilia))."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -998,9 +1174,14 @@ def save_manual_overview(path, name, first, crop, raw, region, traj, valid, cil,
     cols = [tuple(c / 255 for c in col[::-1]) for col in cilium_colours(n_c)]
     tt = 1000 * np.arange(len(traj)) / s.true_fps
     fig, ax = plt.subplots(2, 2, figsize=(14, 10))
-    fig.suptitle(f"{name}  |  manual selection: {sm['n_points']} points on {n_c} cilia  |  "
-                 f"reliable {100 * sm['reliable_fraction']:.0f}% of positions  |  "
-                 f"{sm['n_outlier_frames']} outlier frames", fontsize=12)
+    if outlier is None:
+        fig.suptitle(f"{name}  |  frame by frame: {n_c} cilia, frames {sm['first_frame']}-"
+                     f"{sm['last_frame']}  |  marked {100 * sm['marked_fraction']:.0f}% of positions "
+                     f"(rest interpolated or empty)", fontsize=12)
+    else:
+        fig.suptitle(f"{name}  |  manual selection: {sm['n_points']} points on {n_c} cilia  |  "
+                     f"reliable {100 * sm['reliable_fraction']:.0f}% of positions  |  "
+                     f"{sm['n_outlier_frames']} outlier frames", fontsize=12)
     a = ax[0, 0]
     a.imshow(first, cmap="gray")
     a.add_patch(plt.Rectangle((cx, cy), cw, ch, fill=False, ec="#f08c00", lw=1.5))
@@ -1015,10 +1196,13 @@ def save_manual_overview(path, name, first, crop, raw, region, traj, valid, cil,
     for c in range(n_c):
         idx = np.flatnonzero(cil == c)
         idx = idx[np.argsort(order[idx])]
-        a.plot(rel[0, idx, 0], rel[0, idx, 1], "-o", ms=3, lw=1.2, color=cols[c])
+        t0 = np.flatnonzero(np.isfinite(rel[:, idx, 0]).all(axis=1))
+        if len(t0):
+            a.plot(rel[t0[0], idx, 0], rel[t0[0], idx, 1], "-o", ms=3, lw=1.2, color=cols[c])
     a.set_xlim(-0.5, w - 0.5)
     a.set_ylim(h - 0.5, -0.5)
-    a.set_title("Point paths (reliable frames); line = cilium at frame 0")
+    a.set_title("Point paths (" + ("marked" if outlier is None else "reliable")
+                + " frames); line = cilium on its first frame")
     a.axis("off")
 
     a = ax[1, 0]
@@ -1026,7 +1210,8 @@ def save_manual_overview(path, name, first, crop, raw, region, traj, valid, cil,
         idx = np.flatnonzero(cil == c)
         tip = idx[np.argmax(order[idx])]
         xy = traj[:, tip] * s.um_per_px
-        ok = valid[:, tip]
+        # frame-by-frame: interpolated positions too (marking every 2nd frame would leave no line)
+        ok = np.isfinite(xy).all(axis=1) if outlier is None else valid[:, tip]
         if ok.sum() > 3:
             xy = xy - np.nanmean(xy[ok], axis=0)
             _, _, vt = np.linalg.svd(np.nan_to_num(xy[ok]), full_matrices=False)
@@ -1037,6 +1222,21 @@ def save_manual_overview(path, name, first, crop, raw, region, traj, valid, cil,
     a.set_title("Tip motion")
 
     a = ax[1, 1]
+    if outlier is None:
+        for c in range(n_c):
+            L = length_px[:, c] * s.um_per_px
+            a.plot(tt, L, ".", ms=2, color=cols[c], label=f"cilium {c + 1}")
+        a.set_xlabel("Time (ms)")
+        a.set_ylabel("Fitted length (µm)")
+        a.legend(frameon=False, fontsize=8)
+        a.set_title("Cilium length on marked frames (tip leaving focus shows as drops)")
+        for a in ax.ravel():
+            for sp in ("top", "right"):
+                a.spines[sp].set_visible(False)
+        fig.tight_layout()
+        fig.savefig(path, dpi=120)
+        plt.close(fig)
+        return
     a.plot(tt, disp.max(axis=1) * s.true_fps, color="#495057", lw=0.7, label="peak point speed")
     a.plot(tt, disp.mean(axis=1) * s.true_fps, color="#1c7ed6", lw=0.7, label="mean point speed")
     if outlier.any():
@@ -1260,11 +1460,13 @@ def parse_args(argv):
     ap.add_argument("--manual-selection", action="store_true",
                     help="after cropping, click points along each cilium (base to tip) to be "
                          "tracked. Results go to results/<video>/manual_<method>/")
-    ap.add_argument("--manual-method", choices=["dis", "farneback"], default=None,
+    ap.add_argument("--manual-method", choices=["dis", "farneback", "frame-by-frame"], default=None,
                     help="tracker for --manual-selection: 'dis' (default) = DIS optical flow from "
                          "reference frames, with snapping onto cilia and drift correction; "
                          "'farneback' = Farneback optical flow frame to frame, as in the original "
-                         "Colab script")
+                         "Colab script; 'frame-by-frame' = no tracker, you click every cilium on "
+                         "every frame (Chioccioli et al. 2019), the reference to compare against. "
+                         "With frame-by-frame, --start-frame / --max-frames set the frames shown")
     ap.add_argument("--reuse-points", action="store_true",
                     help="with --manual-selection: use the points saved in manual_points.csv "
                          "without opening the selection window")
@@ -1286,6 +1488,9 @@ def main(argv=None):
         cfg["reuse_crop"] = True
     a.manual_selection = a.manual_selection or bool(cfg.get("manual_selection"))
     a.manual_method = a.manual_method or cfg.get("manual_method", "dis")
+    if a.manual_method == "frame-by-frame":
+        a.manual_selection = True
+    fbf = a.manual_method == "frame-by-frame"
     s = Settings(true_fps=a.fps or float(cfg["true_fps"]),
                  um_per_px=a.um_per_px or float(cfg["um_per_px"]),
                  start_frame=a.start_frame, max_frames=a.max_frames, use_clahe=a.clahe,
@@ -1308,7 +1513,7 @@ def main(argv=None):
 
     def results_dir(vp):
         if a.manual_selection:
-            return out_root / vp.stem / f"manual_{a.manual_method}"
+            return out_root / vp.stem / f"manual_{a.manual_method.replace('-', '_')}"
         return out_root / vp.stem
 
     if a.review:   # look at existing results only
@@ -1346,16 +1551,39 @@ def main(argv=None):
     manual = {}
     if a.manual_selection:
         import point_tool
-        pfile = PROJECT_DIR / point_tool.POINTS_FILE_NAME
+        import frame_tool
+        pfile = PROJECT_DIR / (frame_tool.POINTS_FILE_NAME if fbf else point_tool.POINTS_FILE_NAME)
         saved_pts = point_tool.load_points(pfile)
         kept = []
         for vp, crop in jobs:
             x, y, w, h = crop
-            prev = [q for q in saved_pts.get(vp.name, [])
-                    if x <= q["x"] < x + w and y <= q["y"] < y + h]
+            all_prev = saved_pts.get(vp.name, [])
+            prev = [q for q in all_prev if x <= q["x"] < x + w and y <= q["y"] < y + h]
             if a.reuse_points and prev:
                 pts = prev
                 print(f"{vp.name}: using {len(pts)} saved points")
+            elif fbf:
+                # clicks outside this crop or outside the frames shown are kept in the file as they are
+                f_hi = s.start_frame + (s.max_frames or 10 ** 9)
+                shown = [q for q in prev if s.start_frame <= q["frame"] < f_hi]
+                hidden = [q for q in all_prev if q not in shown]
+                if hidden:
+                    print(f"{vp.name}: note: {len(hidden)} saved clicks are outside this crop or frame "
+                          "range; they are kept in the file but not shown or analysed")
+                print(f"{vp.name}: opening frame-by-frame window (click each cilium base -> tip on "
+                      "every frame; RIGHT = next frame, N = next cilium, ENTER = analyse, ESC = save + quit)")
+                pts, accepted = frame_tool.annotate(
+                    vp, crop, iter_frames, s.start_frame, s.max_frames, initial=shown,
+                    autosave=lambda q, vp=vp, hid=hidden: point_tool.save_points(
+                        pfile, vp.name, hid + q, per_frame=True))
+                point_tool.save_points(pfile, vp.name, hidden + pts, per_frame=True)
+                if not accepted or not pts:
+                    print(f"{vp.name}: {len(pts)} clicks saved to {pfile.name}, not analysed "
+                          "(rerun the same command to continue marking)")
+                    continue
+                manual[vp.name] = pts
+                kept.append((vp, crop))
+                continue
             else:
                 print(f"{vp.name}: opening point window (click along each cilium, base first; "
                       "N = next cilium, ENTER = track)")
@@ -1363,7 +1591,8 @@ def main(argv=None):
                 if not pts:
                     print(f"{vp.name}: skipped (no points)")
                     continue
-            point_tool.save_points(pfile, vp.name, pts)
+            if not fbf:     # (frame-by-frame with --reuse-points: the file is left as it is)
+                point_tool.save_points(pfile, vp.name, pts)
             manual[vp.name] = pts
             kept.append((vp, crop))
         jobs = kept
@@ -1375,6 +1604,27 @@ def main(argv=None):
         if cf and abs(cf - s.true_fps) > 1:
             print(f"  note: file says {cf:g} fps, using true fps = {s.true_fps:g}")
         out = results_dir(vp)
+        if fbf:
+            try:
+                sm = analyse_frame_by_frame(vp, crop, manual[vp.name], s, out)
+            except (ValueError, IOError) as e:
+                print(f"  SKIPPED: {e}")
+                continue
+            print(f"  marked:            {sm['n_cilium_frames_marked']} cilium-frames, frames "
+                  f"{sm['first_frame']}-{sm['last_frame']} ({100 * sm['marked_fraction']:.1f}% of "
+                  "positions clicked, the rest interpolated or empty)")
+            for c in sm["cilia"]:
+                print(f"  cilium {c['cilium']}:  {c['frames_marked']} frames marked "
+                      f"(+{c['frames_interpolated']} interpolated), length {c['length_median_um']} µm, "
+                      f"tip excursion {c['tip_excursion_um']} µm, tip speed median "
+                      f"{c['tip_speed_median_um_s']} / p95 {c['tip_speed_p95_um_s']} µm/s, "
+                      f"main frequency {c['tip_main_frequency_hz']} Hz")
+            print(f"  -> {out}")
+            if len(jobs) == 1 and not a.no_review:
+                import review_tool
+                print("  opening review window (SPACE play/pause, arrows step, Q close)")
+                review_tool.review(vp, out, iter_frames)
+            continue
         if a.manual_selection:
             try:
                 sm = analyse_manual(vp, crop, manual[vp.name], s, out)
