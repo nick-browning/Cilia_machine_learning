@@ -47,6 +47,24 @@
       "console": "integratedTerminal"
     },
     {
+      "name": "Cilia: frame by frame - mark every cilium on every frame (reference)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/cilia_tracking.py",
+      "args": ["--video", "${input:videoPath}", "--manual-method", "frame-by-frame"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Cilia: beat-frequency map, no tracking (FreQ-style)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/cilia_tracking.py",
+      "args": ["--video", "${input:videoPath}", "--method", "freQ"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
       "name": "Cilia: review existing tracking (video player with points)",
       "type": "debugpy",
       "request": "launch",

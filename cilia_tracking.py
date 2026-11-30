@@ -84,6 +84,8 @@ CONFIG = dict(
     video="videos/",          # a video file or a folder of videos (relative to this folder)
     crop=None,                # (x, y, w, h) to skip the crop window, None = ask
     reuse_crop=False,         # True = use the crop saved in crops.csv without asking
+    method="track",           # "track" (follow points), "freQ" (beat-frequency map, no tracking,
+                              #   FreQ-style: see freq_map.py) or "both"
     true_fps=500.0,           # real acquisition frame rate (the file's fps tag is usually wrong)
     um_per_px=0.20,           # spatial calibration, µm per pixel
     manual_selection=False,   # True = click the points to track yourself (after cropping)
@@ -190,6 +192,29 @@ class Settings:
                                         #   base to tip (the paper's users clicked about 7)
     fbf_max_gap_frames: int = 10        # unmarked runs up to this long are filled by linear
                                         #   interpolation (flagged unreliable); longer gaps stay empty
+
+    # beat-frequency map (--method freQ, freq_map.py): FreQ-style per-pixel intensity spectra,
+    # no tracking. Uses beat_min_hz / beat_max_hz as the frequency band
+    freq_blur_sigma: float = 1.0        # Gaussian blur (px) before the spectra (noise vs. detail)
+    freq_window_s: float = 1.0          # Welch segment length (s); shorter clips use one segment
+                                        #   of the whole clip. Resolution = 1 / window
+    freq_grid_hz: float = 0.05          # frequency grid after zero padding (peak placement only;
+                                        #   does not improve the true resolution)
+    freq_min_cycles: float = 3.0        # frequencies with fewer cycles than this in the window are
+                                        #   ignored (a 0.6 s clip cannot measure below 5 Hz)
+    freq_snr_min: float = 10.0          # a pixel is beating if its spectral peak is >= this x
+                                        #   the median power in the band
+    freq_require_moving: bool = True    # ...and it lies in the moving mask (flow-speed test keeps
+                                        #   cell-body shimmer out)
+    freq_min_region_px: int = 10        # beating patches smaller than this are dropped (noise)
+    freq_subharmonic_ratio: float = 0.3 # take f/2 when its peak has >= this x the power of the
+                                        #   peak at f (a cilium crossing a pixel twice per beat
+                                        #   makes it flicker at 2 x CBF)
+    freq_local_ref_sigma_px: float = 6.0  # a pixel at 2-4 x its neighbourhood's CBF (power-averaged
+                                        #   spectrum of beating pixels within ~this radius) is a
+                                        #   harmonic and is divided down; 0 = off (pure FreQ)
+    freq_coherence_sigma_px: float = 3.0  # neighbourhood for the local phase-coherence map
+    freq_time_window_s: float = 0.25    # window for CBF over time (at least 3 beats)
 
     # output
     save_csv: bool = True               # tracks.csv (long format; large for long videos)
@@ -779,6 +804,49 @@ def analyse_video(path: Path, crop, s: Settings, out_dir: Path, progress=True) -
         save_overview(out_dir / "tracking_overview.png", path.name, first, crop, raw, region,
                       activity, moving, traj, valid, exc, s, summary, seeds)
     return summary
+
+
+def analyse_freq(path: Path, crop, s: Settings, out_dir: Path, progress=True) -> dict:
+    """FreQ-style beat-frequency map of the crop (no tracking): see freq_map.py.
+    Writes freq_map.npz, freq_summary.json and freq_overview.png to out_dir."""
+    import dataclasses
+    import freq_map
+    t_start = time.time()
+    raw, first, (px0, py0) = load_cropped(path, crop, s)
+    T = len(raw)
+    if T < 64:
+        raise ValueError(f"only {T} frames, too short for spectra (need >= 64)")
+    cx, cy, cw, ch = crop
+    region = (cx - px0, cy - py0, cw, ch)
+    if progress:
+        print(f"  {T} frames, crop x={cx} y={cy} {cw}x{ch} px "
+              f"({cw * s.um_per_px:.1f} x {ch * s.um_per_px:.1f} µm), {s.true_fps:g} fps")
+    moving = None
+    if s.freq_require_moving:
+        _, moving, _ = detect_moving(preprocess(raw, s), region, s)
+    frames = preprocess(raw, dataclasses.replace(s, pre_blur_sigma=s.freq_blur_sigma))
+    res = freq_map.analyse(frames, region, moving, s, progress)
+    sm = dict(video=path.name, crop_x=cx, crop_y=cy, crop_w=cw, crop_h=ch, **res["summary"],
+              moving_fraction_of_crop=round(float(moving.mean()), 4) if moving is not None else None,
+              true_fps=s.true_fps, um_per_px=s.um_per_px, file_fps_tag=container_fps(path),
+              runtime_s=round(time.time() - t_start, 1),
+              analysed_at=datetime.now().isoformat(timespec="seconds"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with open(out_dir / "freq_summary.json", "w") as f:
+        json.dump(dict(summary=sm, settings=asdict(s)), f, indent=2)
+    x, y, w, h = region
+    np.savez_compressed(
+        out_dir / "freq_map.npz",
+        cbf_hz=res["cbf_hz"], snr=res["snr"], power=res["power"], beating=res["beating"],
+        subharmonic_used=res["subharmonic_used"], phase=res["phase"], coherence=res["coherence"],
+        phasor=res.get("phasor", np.zeros((h, w), np.complex64)),
+        moving_mask=moving if moving is not None else np.ones((h, w), bool),
+        freqs=res["freqs"], mean_psd=res["mean_psd"], cbf_t_hz=res["cbf_t"], cbf_t_s=res["cbf_t_s"],
+        crop=np.array(crop), fps=s.true_fps, um_per_px=s.um_per_px)
+    if s.save_plots:
+        freq_map.save_overview(out_dir / "freq_overview.png", path.name, first, crop,
+                               raw[0, y:y + h, x:x + w], res, s)
+    return sm
 
 
 # =============================================================================
@@ -1457,6 +1525,10 @@ def parse_args(argv):
     ap.add_argument("--no-csv", action="store_true", help="skip tracks.csv (tracks.npz is always written)")
     ap.add_argument("--no-video", action="store_true", help="skip tracking_overlay.mp4")
     ap.add_argument("--no-plots", action="store_true")
+    ap.add_argument("--method", choices=["track", "freQ", "both"], default=None,
+                    help="'track' (default) = follow points on the cilia; 'freQ' = FreQ-style "
+                         "beat-frequency map from per-pixel intensity spectra, no tracking "
+                         "(robust on poor footage; results/<video>/freq/); 'both' = both")
     ap.add_argument("--manual-selection", action="store_true",
                     help="after cropping, click points along each cilium (base to tip) to be "
                          "tracked. Results go to results/<video>/manual_<method>/")
@@ -1491,6 +1563,9 @@ def main(argv=None):
     if a.manual_method == "frame-by-frame":
         a.manual_selection = True
     fbf = a.manual_method == "frame-by-frame"
+    a.method = a.method or cfg.get("method", "track")
+    if a.manual_selection and a.method != "track":
+        raise SystemExit("--method freQ/both does not combine with manual selection")
     s = Settings(true_fps=a.fps or float(cfg["true_fps"]),
                  um_per_px=a.um_per_px or float(cfg["um_per_px"]),
                  start_frame=a.start_frame, max_frames=a.max_frames, use_clahe=a.clahe,
@@ -1517,6 +1592,9 @@ def main(argv=None):
         return out_root / vp.stem
 
     if a.review:   # look at existing results only
+        if a.method == "freQ":
+            raise SystemExit("--review shows tracked points; for --method freQ open "
+                             "results/<video>/freq/freq_overview.png")
         import review_tool
         for vp in videos:
             res = results_dir(vp)
@@ -1625,6 +1703,31 @@ def main(argv=None):
                 print("  opening review window (SPACE play/pause, arrows step, Q close)")
                 review_tool.review(vp, out, iter_frames)
             continue
+        if a.method in ("freQ", "both"):
+            fout = out_root / vp.stem / "freq"
+            try:
+                fs = analyse_freq(vp, crop, s, fout)
+            except (ValueError, IOError) as e:
+                print(f"  SKIPPED (freq): {e}")
+                fs = None
+            if fs and fs["status"] == "beating detected":
+                print(f"  CBF (field):       {fs['cbf_field_hz']:.2f} Hz  (pixel median "
+                      f"{fs['cbf_median_hz']:.2f}, IQR {fs['cbf_p25_hz']:.2f}-{fs['cbf_p75_hz']:.2f} Hz)")
+                print(f"  active area:       {100 * fs['active_fraction_of_crop']:.0f}% of crop, "
+                      f"median SNR {fs['snr_median']:.0f}, peak FWHM {fs['field_peak_fwhm_hz']:.2f} Hz")
+                if fs["metachronal_wavelength_um"]:
+                    print(f"  metachronal wave:  {fs['metachronal_wavelength_um']} µm, travelling "
+                          f"{fs['metachronal_direction_deg']:.0f}° (strength "
+                          f"{fs['metachronal_wave_strength']:.2f})")
+                if fs["cbf_over_time_sd_hz"] is not None:
+                    print(f"  CBF over time:     SD {fs['cbf_over_time_sd_hz']:.2f} Hz, range "
+                          f"{fs['cbf_over_time_range_hz']:.2f} Hz")
+            elif fs:
+                print(f"  freq:              {fs['status']}")
+            if fs:
+                print(f"  -> {fout}")
+            if a.method == "freQ":
+                continue
         if a.manual_selection:
             try:
                 sm = analyse_manual(vp, crop, manual[vp.name], s, out)
